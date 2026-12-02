@@ -4,6 +4,7 @@ import datetime
 import functools
 import gc
 import socket
+import struct
 import traceback
 import typing
 import unittest
@@ -1584,6 +1585,206 @@ class MaxMessageSizeTest(WebSocketBaseTestCase):
         self.assertEqual(ws.close_reason, "message too big")
         # TODO: Needs tests of messages split over multiple
         # continuation frames.
+
+
+def _masked_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
+    """Build a masked client-to-server WebSocket frame."""
+    first_byte = (0x80 if fin else 0x00) | opcode
+    mask = b"\x00\x00\x00\x00"
+    length = len(payload)
+    if length < 126:
+        header = bytes([first_byte, 0x80 | length])
+    elif length <= 0xFFFF:
+        header = bytes([first_byte, 0x80 | 126]) + struct.pack("!H", length)
+    else:
+        header = bytes([first_byte, 0x80 | 127]) + struct.pack("!Q", length)
+    return header + mask + payload
+
+
+class ConnectionStateTest(WebSocketBaseTestCase):
+    """Tests for the handshake/open/closing/closed state machine.
+
+    These exercise the races that used to produce a duplicate on_close
+    callback or leave the IOStream open: a close frame arriving while a
+    fragmented message is being read, and a disconnect before the
+    application's open() handler has finished.
+    """
+
+    def get_app(self):
+        self.close_future: Future[tuple[int | None, str | None]] = Future()
+        self.open_error_close_future: Future[
+            tuple[int | None, str | None]
+        ] = Future()
+        self.open_started = asyncio.Event()
+        self.open_allowed = asyncio.Event()
+        self.handlers: list[CountingHandler] = []
+
+        test = self
+
+        class CountingHandler(TestWebSocketHandler):
+            def initialize(self, **kwargs):  # type: ignore[override]
+                super().initialize(**kwargs)
+                self.on_close_count = 0
+                self.pings: list[bytes] = []
+                self.messages: list[object] = []
+                test.handlers.append(self)
+
+            def on_message(self, message):
+                self.messages.append(message)
+
+            def on_ping(self, data):
+                self.pings.append(data)
+
+            def on_close(self):
+                self.on_close_count += 1
+                super().on_close()
+
+        class BlockingOpenHandler(CountingHandler):
+            async def open(self):
+                test.open_started.set()
+                # Keep the connection in its post-upgrade/pre-open window so
+                # a test can disconnect before open() has completed.
+                await test.open_allowed.wait()
+
+        class ErrorInOpenHandler(CountingHandler):
+            def open(self):
+                raise RuntimeError("boom in open")
+
+        app = Application(
+            [
+                ("/echo", CountingHandler, dict(close_future=self.close_future)),
+                (
+                    "/blocking_open",
+                    BlockingOpenHandler,
+                    dict(close_future=self.close_future),
+                ),
+                (
+                    "/error_in_open",
+                    ErrorInOpenHandler,
+                    dict(close_future=self.open_error_close_future),
+                ),
+            ]
+        )
+        return app
+
+    async def raw_connect(self, path: str = "/echo") -> IOStream:
+        stream = IOStream(socket.socket())
+        self.conns_to_close.append(stream)
+        await stream.connect(("127.0.0.1", self.get_http_port()))
+        stream.write(
+            b"GET " + path.encode() + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
+        )
+        await stream.read_until(b"\r\n\r\n")
+        return stream
+
+    @gen_test
+    async def test_close_during_fragmented_message(self):
+        # A close frame interleaved with the fragments of a binary message
+        # must tear the connection down exactly once and never deliver the
+        # half-assembled message.
+        stream = await self.raw_connect()
+        # Begin a fragmented binary message but never finish it.
+        stream.write(_masked_frame(0x2, b"part1", fin=False))
+        # Send a close frame while the message is still incomplete.
+        stream.write(_masked_frame(0x8, struct.pack("!H", 1001) + b"bye"))
+        # The server echoes the close and shuts down.
+        data = await stream.read_until_close()
+        self.assertIn(b"\x88", data)
+
+        code, reason = await self.close_future
+        self.assertEqual(code, 1001)
+        self.assertEqual(reason, "bye")
+
+    @gen_test
+    async def test_on_close_called_exactly_once_on_abort(self):
+        await self.ws_connect("/echo")
+        handler = self.handlers[-1]
+        protocol = handler.ws_connection
+        assert protocol is not None
+        # Hammer the teardown paths: a protocol abort followed by repeated
+        # closes must still surface on_close a single time.
+        protocol._abort()
+        protocol._abort()
+        protocol.close(1000)
+        await self.close_future
+        self.assertEqual(handler.on_close_count, 1)
+
+    @gen_test
+    async def test_disconnect_before_open_completes(self):
+        stream = await self.raw_connect("/blocking_open")
+        await self.open_started.wait()
+        # The upgrade has happened and the stream was detached, but the
+        # application open() coroutine is still suspended. Drop the peer now.
+        stream.close()
+        # Allow open() to finish; teardown must still release the stream and
+        # deliver on_close exactly once.
+        self.open_allowed.set()
+        code, reason = await self.close_future
+        self.assertIsNone(code)
+
+    @gen_test
+    async def test_frames_after_close_are_not_delivered(self):
+        ws = await self.ws_connect("/echo")
+        handler = self.handlers[-1]
+        # Write masked frames straight onto the wire: a normal text frame and
+        # a ping, then a close, then more frames that arrive after the
+        # closing handshake has started.
+        stream = ws.stream
+        stream.write(_masked_frame(0x1, b"before"))
+        stream.write(_masked_frame(0x9, b"ping-data"))
+        stream.write(_masked_frame(0x8, b""))
+        stream.write(_masked_frame(0x1, b"after"))
+        stream.write(_masked_frame(0x9, b"late-ping"))
+        await self.close_future
+        # Only the pre-close data frame is delivered; buffered frames that
+        # follow the close must not reach the application.
+        self.assertEqual(handler.messages, ["before"])
+        self.assertEqual(handler.pings, [b"ping-data"])
+
+    @gen_test
+    async def test_state_progression(self):
+        from tornado.websocket import _WebSocketConnectionState as S
+
+        ws = await self.ws_connect("/echo")
+        protocol = ws.protocol
+        self.assertIs(protocol.state, S.OPEN)
+        protocol.close(1000)
+        self.assertIn(protocol.state, (S.CLOSING, S.CLOSED))
+        # Closing the underlying stream drives the connection to CLOSED.
+        ws.stream.close()
+        await self.close_future
+        self.assertIs(protocol.state, S.CLOSED)
+
+    @gen_test
+    async def test_on_close_delivered_when_open_raises(self):
+        # When open() raises, the frame loop never starts, so finalization
+        # must still release the stream and deliver on_close exactly once.
+        with ExpectLog(app_log, "Uncaught exception"):
+            ws = await self.ws_connect("/error_in_open")
+            # A terminal None message arrives on the client.
+            self.assertIsNone(await ws.read_message())
+        handler = self.handlers[-1]
+        code, reason = await self.open_error_close_future
+        self.assertEqual(handler.on_close_count, 1)
+        self.assertIsNone(code)
+
+    @gen_test
+    async def test_client_close_notification_delivered_once(self):
+        # The client's on_ws_connection_close/on_connection_close may be
+        # reached from both the frame loop and an external stream-close path.
+        # Repeated entry must still surface the terminal None message once.
+        ws = await self.ws_connect("/echo")
+        deliveries: list[object] = []
+        ws._on_message_callback = deliveries.append
+        ws.on_ws_connection_close(1000, "bye")
+        ws.on_ws_connection_close(1000, "bye")
+        ws.on_connection_close()
+        await gen.sleep(0.05)
+        self.assertEqual(deliveries, [None])
+        self.assertTrue(ws._connection_close_called)
 
 
 class FakeHandshakeServer(TCPServer):

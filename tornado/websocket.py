@@ -14,6 +14,7 @@ defined in `RFC 6455 <http://tools.ietf.org/html/rfc6455>`_.
 import abc
 import asyncio
 import base64
+import enum
 import functools
 import hashlib
 import logging
@@ -113,6 +114,27 @@ de_dupe_gen_log = functools.lru_cache(gen_log.log)
 
 class WebSocketError(Exception):
     pass
+
+
+class _WebSocketConnectionState(enum.Enum):
+    """The lifecycle state of a WebSocket connection.
+
+    The states form a strict forward-only progression:
+
+    * ``HANDSHAKE``: the HTTP upgrade is in progress and no WebSocket
+      frames have been exchanged.
+    * ``OPEN``: the handshake completed successfully; data and control
+      frames may be exchanged.
+    * ``CLOSING``: a closing handshake has been initiated by one or both
+      sides, but the underlying stream may still carry in-flight frames.
+    * ``CLOSED``: the connection is fully shut down; the stream has been
+      released and the close callback has been delivered exactly once.
+    """
+
+    HANDSHAKE = enum.auto()
+    OPEN = enum.auto()
+    CLOSING = enum.auto()
+    CLOSED = enum.auto()
 
 
 class WebSocketClosedError(WebSocketError):
@@ -659,8 +681,32 @@ class WebSocketProtocol(abc.ABC):
     def __init__(self, handler: "_WebSocketDelegate") -> None:
         self.handler = handler
         self.stream: IOStream | None = None
+        # The connection starts in the HANDSHAKE state and only moves
+        # forward through OPEN -> CLOSING -> CLOSED. All transitions go
+        # through the helpers below so that the stream is released and the
+        # close callback is delivered exactly once.
+        self._state = _WebSocketConnectionState.HANDSHAKE
+        # Retained as read-only views of the state so external code that
+        # relied on these attributes keeps working.
         self.client_terminated = False
         self.server_terminated = False
+        # The close code/reason received from the peer, if any. Concrete
+        # protocols initialize these in their own __init__.
+        self.close_code: int | None
+        self.close_reason: str | None
+        # Guards the single delivery of on_ws_connection_close.
+        self._close_notified = False
+
+    @property
+    def state(self) -> _WebSocketConnectionState:
+        """The current `_WebSocketConnectionState` of the connection."""
+        return self._state
+
+    def _transition_to(self, state: _WebSocketConnectionState) -> None:
+        # States are ordered, so a transition is only allowed to move
+        # forward. This makes repeated calls to close()/abort() harmless.
+        if state.value > self._state.value:
+            self._state = state
 
     def _run_callback(
         self, callback: Callable[..., Any], *args: Any, **kwargs: Any
@@ -699,9 +745,41 @@ class WebSocketProtocol(abc.ABC):
         """Instantly aborts the WebSocket connection by closing the socket"""
         self.client_terminated = True
         self.server_terminated = True
+        self._transition_to(_WebSocketConnectionState.CLOSING)
         if self.stream is not None:
+            # close() is idempotent on the stream, so this is safe even if
+            # the read loop has already observed the closure.
             self.stream.close()  # forcibly tear down the connection
-        self.close()  # let the subclass cleanup
+        self.close()  # let the subclass clean up its pending state
+        self._finalize_close()
+
+    def _finalize_close(self) -> None:
+        """Move to the terminal CLOSED state and notify the handler once.
+
+        This is the single funnel through which every teardown path passes,
+        guaranteeing that the close callback is delivered exactly once and
+        that any pending state (the periodic ping task, the shutdown
+        timeout) is cleaned up.
+        """
+        if self._close_notified:
+            return
+        self._close_notified = True
+        self.client_terminated = True
+        self.server_terminated = True
+        self._cancel_ping()
+        self._clear_waiting_timeout()
+        self._transition_to(_WebSocketConnectionState.CLOSED)
+        if self.stream is not None and not self.stream.closed():
+            self.stream.close()
+        self.handler.on_ws_connection_close(self.close_code, self.close_reason)
+
+    def _clear_waiting_timeout(self) -> None:
+        # Subclasses that use a graceful-shutdown timeout override this.
+        pass
+
+    def _cancel_ping(self) -> None:
+        # Subclasses that run a periodic ping task override this.
+        pass
 
     @abc.abstractmethod
     def close(self, code: int | None = None, reason: str | None = None) -> None:
@@ -1025,6 +1103,16 @@ class WebSocketProtocol13(WebSocketProtocol):
             self._abort()
             return
 
+        # The handshake (including the application's open() callback) is
+        # complete; frames may now be exchanged. If the connection is still
+        # in the HANDSHAKE state, move to OPEN. If open() already called
+        # close()/abort() (moving us to CLOSING/CLOSED) we still enter the
+        # frame loop when a stream exists so a peer's echoed close frame can
+        # be read and the close code recorded; _handle_message drops any
+        # frames that arrive once we are no longer OPEN.
+        if self._state is _WebSocketConnectionState.HANDSHAKE:
+            self._transition_to(_WebSocketConnectionState.OPEN)
+
         await self._receive_frame_loop()
 
     def _parse_extensions_header(
@@ -1206,7 +1294,12 @@ class WebSocketProtocol13(WebSocketProtocol):
     async def _receive_frame_loop(self) -> None:
         try:
             work = 0  # See _YIELD_THRESHOLD
-            while not self.client_terminated:
+            # Keep reading while we may still receive the peer's closing
+            # handshake. We stop once the client has terminated or the
+            # connection has reached the terminal CLOSED state.
+            while not self.client_terminated and (
+                self._state is not _WebSocketConnectionState.CLOSED
+            ):
                 start = self._wire_bytes_in
                 await self._receive_frame()
                 work += _FRAME_YIELD_COST + self._wire_bytes_in - start
@@ -1216,7 +1309,10 @@ class WebSocketProtocol13(WebSocketProtocol):
         except StreamClosedError:
             self._abort()
         finally:
-            self.handler.on_ws_connection_close(self.close_code, self.close_reason)
+            # Every exit from the frame loop (clean close, stream error, or
+            # an abort triggered elsewhere) funnels through finalization so
+            # the close callback fires exactly once.
+            self._finalize_close()
 
     async def _read_bytes(self, n: int) -> bytes:
         data = await self.stream.read_bytes(n)
@@ -1310,10 +1406,29 @@ class WebSocketProtocol13(WebSocketProtocol):
 
     def _handle_message(self, opcode: int, data: bytes) -> "Optional[Future[None]]":
         """Execute on_message, returning its Future if it is a coroutine."""
-        if self.client_terminated:
+        opcode_is_control = opcode & 0x8
+
+        if opcode == 0x8:
+            # A close frame is the one frame that must still be honored after
+            # we have entered the CLOSING state, so it is handled before the
+            # general state guard. It is processed at most once because it
+            # sets client_terminated, which stops the receive frame loop.
+            if self.client_terminated:
+                return None
+            self.client_terminated = True
+            if len(data) >= 2:
+                self.close_code = struct.unpack(">H", data[:2])[0]
+            if len(data) > 2:
+                self.close_reason = to_unicode(data[2:])
+            # Echo the received close code, if any (RFC 6455 section 5.5.1).
+            self.close(self.close_code)
             return None
 
-        opcode_is_control = opcode & 0x8
+        # Once the closing handshake has begun, no further application data or
+        # control frames (ping/pong) are delivered.
+        if self._state is not _WebSocketConnectionState.OPEN:
+            return None
+
         # _frame_compressed does not apply to control frames.
         # Control frames are never compressed.
         if self._frame_compressed and not opcode_is_control:
@@ -1342,15 +1457,6 @@ class WebSocketProtocol13(WebSocketProtocol):
             # Binary data
             self._message_bytes_in += len(data)
             return self._run_callback(self.handler.on_message, data)
-        elif opcode == 0x8:
-            # Close
-            self.client_terminated = True
-            if len(data) >= 2:
-                self.close_code = struct.unpack(">H", data[:2])[0]
-            if len(data) > 2:
-                self.close_reason = to_unicode(data[2:])
-            # Echo the received close code, if any (RFC 6455 section 5.5.1).
-            self.close(self.close_code)
         elif opcode == 0x9:
             # Ping
             self._send_pong(data)
@@ -1375,7 +1481,10 @@ class WebSocketProtocol13(WebSocketProtocol):
             return
         # This ping supersedes any that were waiting for an answer.
         self._pending_pong = None
-        if self.server_terminated:
+        if self._state in (
+            _WebSocketConnectionState.CLOSING,
+            _WebSocketConnectionState.CLOSED,
+        ):
             # No frames may be sent after a close frame.
             return
         try:
@@ -1397,10 +1506,30 @@ class WebSocketProtocol13(WebSocketProtocol):
             self._pending_pong = None
             self._send_pong(data)
 
+    def _clear_waiting_timeout(self) -> None:
+        if self._waiting is not None and self.stream is not None:
+            self.stream.io_loop.remove_timeout(self._waiting)
+        self._waiting = None
+
+    def _cancel_ping(self) -> None:
+        if self._ping_coroutine is not None:
+            self._ping_coroutine.cancel()
+            self._ping_coroutine = None
+
     def close(self, code: int | None = None, reason: str | None = None) -> None:
-        """Closes the WebSocket connection."""
+        """Closes the WebSocket connection.
+
+        Initiates the closing handshake by sending a close frame (unless one
+        has already been sent) and moves the connection into the CLOSING
+        state. Safe to call more than once; subsequent calls are no-ops for
+        the parts of the handshake that have already happened.
+        """
+        if self._state is _WebSocketConnectionState.CLOSED:
+            return
+
         if not self.server_terminated:
-            if not self.stream.closed():
+            self.server_terminated = True
+            if self.stream is not None and not self.stream.closed():
                 if code is None and reason is not None:
                     code = 1000  # "normal closure" status code
                 if code is None:
@@ -1413,21 +1542,26 @@ class WebSocketProtocol13(WebSocketProtocol):
                     self._write_frame(True, 0x8, close_data)
                 except StreamClosedError:
                     self._abort()
-            self.server_terminated = True
+                    return
+
+        # A close frame has now been sent or was already outstanding, so the
+        # connection is at least CLOSING.
+        self._transition_to(_WebSocketConnectionState.CLOSING)
+
         if self.client_terminated:
-            if self._waiting is not None:
-                self.stream.io_loop.remove_timeout(self._waiting)
-                self._waiting = None
-            self.stream.close()
-        elif self._waiting is None:
+            # Both sides have closed: there is nothing to wait for. Tear the
+            # stream down immediately and run the single close notification.
+            self._clear_waiting_timeout()
+            if self.stream is not None:
+                self.stream.close()
+            self._finalize_close()
+        elif self._waiting is None and self.stream is not None:
             # Give the client a few seconds to complete a clean shutdown,
             # otherwise just close the connection.
             self._waiting = self.stream.io_loop.add_timeout(
                 self.stream.io_loop.time() + 5, self._abort
             )
-        if self._ping_coroutine:
-            self._ping_coroutine.cancel()
-            self._ping_coroutine = None
+        self._cancel_ping()
 
     def is_closing(self) -> bool:
         """Return ``True`` if this connection is closing.
@@ -1436,7 +1570,10 @@ class WebSocketProtocol13(WebSocketProtocol):
         initiated its closing handshake or if the stream has been
         shut down uncleanly.
         """
-        return self.stream.closed() or self.client_terminated or self.server_terminated
+        return (
+            self._state is not _WebSocketConnectionState.OPEN
+            and self._state is not _WebSocketConnectionState.HANDSHAKE
+        ) or (self.stream is not None and self.stream.closed())
 
     def set_nodelay(self, x: bool) -> None:
         self.stream.set_nodelay(x)
@@ -1540,6 +1677,9 @@ class WebSocketClientConnection(simple_httpclient._HTTPConnection):
         self._on_message_callback = on_message_callback
         self.close_code: int | None = None
         self.close_reason: str | None = None
+        # Ensures the connection-close handling (the terminal None message
+        # and tcp_client teardown) runs exactly once.
+        self._connection_close_called = False
         self.params = _WebSocketParams(
             ping_interval=ping_interval,
             ping_timeout=ping_timeout,
@@ -1611,6 +1751,9 @@ class WebSocketClientConnection(simple_httpclient._HTTPConnection):
             self.protocol = None
 
     def on_connection_close(self) -> None:
+        if self._connection_close_called:
+            return
+        self._connection_close_called = True
         if not self.connect_future.done():
             self.connect_future.set_exception(StreamClosedError())
         self._on_message(None)
@@ -1662,6 +1805,8 @@ class WebSocketClientConnection(simple_httpclient._HTTPConnection):
             self.protocol = None
             return
         self.protocol.stream = self.connection.detach()
+        # The handshake is complete; the protocol may now exchange frames.
+        self.protocol._transition_to(_WebSocketConnectionState.OPEN)
 
         IOLoop.current().add_callback(self.protocol._receive_frame_loop)
         self.protocol.start_pinging()
