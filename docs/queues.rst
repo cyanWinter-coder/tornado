@@ -33,3 +33,7 @@
    QueueFull
    ^^^^^^^^^
    .. autoexception:: QueueFull
+
+   QueueClosed
+   ^^^^^^^^^^^
+   .. autoexception:: QueueClosed

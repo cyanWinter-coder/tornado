@@ -695,6 +695,8 @@ tornado.queues.Queue.__aiter__: method(self)
 tornado.queues.Queue.__init__: method(self, maxsize=0)
 tornado.queues.Queue.__repr__: method(self)
 tornado.queues.Queue.__str__: method(self)
+tornado.queues.Queue.close: method(self, immediate=False)
+tornado.queues.Queue.closed: method(self)
 tornado.queues.Queue.empty: method(self)
 tornado.queues.Queue.full: method(self)
 tornado.queues.Queue.get: method(self, timeout=None)
@@ -704,9 +706,12 @@ tornado.queues.Queue.maxsize: property
 tornado.queues.Queue.put: method(self, item, timeout=None)
 tornado.queues.Queue.put_nowait: method(self, item)
 tornado.queues.Queue.qsize: method(self)
+tornado.queues.Queue.shutdown: method(self, immediate=False)
 tornado.queues.Queue.task_done: method(self)
+tornado.queues.QueueClosed: class(builtins.Exception)
 tornado.queues.QueueEmpty: class(builtins.Exception)
 tornado.queues.QueueFull: class(builtins.Exception)
+tornado.queues.QueueShutDown: alias of tornado.queues.QueueClosed
 
 [tornado.routing]
 tornado.routing.AnyMatches: class(tornado.routing.Matcher)

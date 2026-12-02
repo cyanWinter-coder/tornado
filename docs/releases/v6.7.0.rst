@@ -267,6 +267,21 @@ Type annotation changes
 - When a task waiting to enter ``async with`` on a `.Semaphore` or `.Lock` is cancelled after
   the lock has been handed to it, the lock is now released instead of being held forever.
 
+`tornado.queues`
+~~~~~~~~~~~~~~~~
+
+- `.Queue` has new `.Queue.close` (and `.Queue.shutdown`, an alias matching
+  `asyncio.Queue.shutdown`) methods for graceful shutdown. A closed queue accepts no new
+  items (`.Queue.put` and `.Queue.put_nowait` raise the new `QueueClosed`, also available
+  under the alias `QueueShutDown`), but items that were already put can still be retrieved;
+  once the queue has drained, `.Queue.get` raises `QueueClosed` and ``async for`` ends
+  normally. Closing wakes any coroutines waiting in `.Queue.get` or `.Queue.put`, so they
+  no longer hang forever.
+- If a task waiting in ``await queue.get()`` is cancelled after an item has been handed to
+  it, the item is now put back in the queue (or passed to the next waiting getter) instead
+  of being lost. Previously the item stayed counted as unfinished, so ``queue.join()``
+  never completed (#2826).
+
 `tornado.platform.asyncio`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

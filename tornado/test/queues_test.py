@@ -409,6 +409,272 @@ class LifoQueueJoinTest(QueueJoinTest):
         self.assertTrue(q.empty())
 
 
+class QueueCloseTest(AsyncTestCase):
+    queue_class = queues.Queue
+
+    @gen_test
+    def test_close_refuses_new_items(self):
+        q: queues.Queue[int] = self.queue_class()
+        q.close()
+        self.assertTrue(q.closed())
+        self.assertRaises(queues.QueueClosed, q.put_nowait, 0)
+        with self.assertRaises(queues.QueueClosed):
+            yield q.put(0)
+
+    @gen_test
+    def test_close_drains_before_failing(self):
+        q: queues.Queue[int] = self.queue_class()
+        q.put_nowait(0)
+        q.put_nowait(1)
+        q.close()
+        self.assertEqual(0, q.get_nowait())
+        self.assertEqual(1, (yield q.get()))
+        self.assertEqual(0, q.qsize())
+        self.assertRaises(queues.QueueClosed, q.get_nowait)
+        with self.assertRaises(queues.QueueClosed):
+            yield q.get()
+
+    @gen_test
+    def test_close_wakes_getters(self):
+        q: queues.Queue[int] = self.queue_class()
+        getters = [asyncio.ensure_future(q.get()) for _ in range(3)]
+        yield gen.moment
+        self.assertEqual(3, len(q._getters))
+        q.close()
+        for getter in getters:
+            with self.assertRaises(queues.QueueClosed):
+                yield getter
+        self.assertEqual(0, len(q._getters))
+
+    @gen_test
+    def test_close_wakes_putters(self):
+        q: queues.Queue[int] = self.queue_class(maxsize=1)
+        q.put_nowait(0)
+        putters = [asyncio.ensure_future(q.put(i)) for i in range(1, 4)]
+        yield gen.moment
+        self.assertEqual(3, len(q._putters))
+        q.close()
+        for putter in putters:
+            with self.assertRaises(queues.QueueClosed):
+                yield putter
+        self.assertEqual(0, len(q._putters))
+        # The item accepted before close is still retrievable.
+        self.assertEqual(0, q.get_nowait())
+        self.assertRaises(queues.QueueClosed, q.get_nowait)
+
+    @gen_test
+    def test_close_wakes_timed_out_waiters(self):
+        # Waiters that already timed out must not blow up close().
+        put_q: queues.Queue[int] = queues.Queue(maxsize=1)
+        put_q.put_nowait(0)
+        put = put_q.put(1, timeout=timedelta(seconds=0.01))
+
+        get_q: queues.Queue[int] = queues.Queue()
+        getter = asyncio.ensure_future(get_q.get(timeout=timedelta(seconds=0.01)))
+
+        yield gen.sleep(0.02)
+        self.assertTrue(put.done())
+        self.assertTrue(getter.done())
+        put_q.close()
+        get_q.close()
+        self.assertRaises(TimeoutError, put.result)
+        self.assertRaises(TimeoutError, getter.result)
+
+    @gen_test
+    def test_async_for_stops_on_close(self):
+        q: queues.Queue[int] = queues.Queue()
+        q.put_nowait(1)
+        q.put_nowait(2)
+        q.close()
+
+        async def drain():
+            return [item async for item in q]
+
+        self.assertEqual([1, 2], (yield drain()))
+
+    @gen_test
+    def test_async_for_wakes_on_close(self):
+        q: queues.Queue[int] = self.queue_class()
+
+        async def drain():
+            return [item async for item in q]
+
+        consumer = asyncio.ensure_future(drain())
+        yield gen.moment
+        q.close()
+        self.assertEqual([], (yield consumer))
+
+    @gen_test
+    def test_close_idempotent(self):
+        q: queues.Queue[int] = self.queue_class()
+        q.close()
+        q.close()
+        self.assertTrue(q.closed())
+
+    @gen_test
+    def test_shutdown_is_alias(self):
+        q: queues.Queue[int] = self.queue_class()
+        self.assertIs(queues.QueueShutDown, queues.QueueClosed)
+        q.shutdown()
+        self.assertTrue(q.closed())
+        self.assertRaises(queues.QueueClosed, q.put_nowait, 0)
+
+    @gen_test
+    def test_close_immediate_discards_items(self):
+        q: queues.Queue[int] = self.queue_class()
+        for i in range(3):
+            q.put_nowait(i)
+        join = asyncio.ensure_future(q.join())
+        self.assertFalse(join.done())
+        q.close(immediate=True)
+        self.assertEqual(0, q.qsize())
+        self.assertTrue(q.empty())
+        yield join
+        self.assertRaises(queues.QueueClosed, q.get_nowait)
+
+    @gen_test
+    def test_close_leaves_join_waiting(self):
+        # Without ``immediate``, accepted items remain unfinished, so join()
+        # still waits for them to be processed.
+        q: queues.Queue[int] = self.queue_class()
+        for i in range(3):
+            q.put_nowait(i)
+        join = asyncio.ensure_future(q.join())
+        q.close()
+        self.assertFalse(join.done())
+        for _ in range(3):
+            yield q.get()
+            q.task_done()
+        yield join
+
+    @gen_test
+    def test_each_item_delivered_once(self):
+        # Closing must not duplicate or drop accepted items.
+        items: list[typing.Any] = self.make_items()
+        q: queues.Queue[typing.Any] = self.queue_class()
+        for item in items:
+            q.put_nowait(item)
+        q.close()
+        received = []
+        while True:
+            try:
+                received.append(q.get_nowait())
+            except queues.QueueClosed:
+                break
+        self.assertEqual(self.items_in_order(items), received)
+
+    def make_items(self):
+        return list(range(10))
+
+    def items_in_order(self, items):
+        return items
+
+
+class PriorityQueueCloseTest(QueueCloseTest):
+    queue_class = queues.PriorityQueue
+
+    @gen_test
+    def test_close_drains_before_failing(self):
+        q: queues.PriorityQueue[tuple[int, str]] = self.queue_class()
+        q.put_nowait((1, "a"))
+        q.put_nowait((0, "b"))
+        q.close()
+        self.assertEqual((0, "b"), q.get_nowait())
+        self.assertEqual((1, "a"), q.get_nowait())
+        self.assertRaises(queues.QueueClosed, q.get_nowait)
+
+    def make_items(self):
+        return [(i, str(i)) for i in range(10)]
+
+    def items_in_order(self, items):
+        return sorted(items)
+
+
+class LifoQueueCloseTest(QueueCloseTest):
+    queue_class = queues.LifoQueue
+
+    @gen_test
+    def test_close_drains_before_failing(self):
+        q: queues.LifoQueue[int] = self.queue_class()
+        q.put_nowait(1)
+        q.put_nowait(2)
+        q.close()
+        self.assertEqual(2, q.get_nowait())
+        self.assertEqual(1, q.get_nowait())
+        self.assertRaises(queues.QueueClosed, q.get_nowait)
+
+    def items_in_order(self, items):
+        return list(reversed(items))
+
+
+class QueueCancelledGetterTest(AsyncTestCase):
+    queue_class = queues.Queue
+
+    @gen_test
+    async def test_cancelled_get_does_not_lose_item(self):
+        q: queues.Queue[int] = self.queue_class()
+
+        async def consume():
+            return await q.get()
+
+        consumer = asyncio.ensure_future(consume())
+        await asyncio.sleep(0)  # the getter is waiting
+        q.put_nowait(0)
+        consumer.cancel()  # before the consumer can return the item
+        with self.assertRaises(asyncio.CancelledError):
+            await consumer
+        # The item is back in the queue and still counted as unfinished.
+        self.assertEqual(1, q.qsize())
+        self.assertEqual(1, q._unfinished_tasks)
+        self.assertEqual(0, q.get_nowait())
+        q.task_done()
+        await q.join()
+
+    @gen_test
+    async def test_cancelled_get_passes_item_to_next_getter(self):
+        q: queues.Queue[int] = self.queue_class()
+
+        async def consume():
+            return await q.get()
+
+        first = asyncio.ensure_future(consume())
+        second = asyncio.ensure_future(consume())
+        await asyncio.sleep(0)
+        self.assertEqual(2, len(q._getters))
+        q.put_nowait(0)  # offered to the first getter
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(0, await second)
+
+    @gen_test
+    async def test_cancelled_get_after_immediate_close_does_not_hang_join(self):
+        q: queues.Queue[int] = self.queue_class()
+
+        async def consume():
+            return await q.get()
+
+        consumer = asyncio.ensure_future(consume())
+        await asyncio.sleep(0)
+        q.put_nowait(0)  # handed to the getter
+        q.close(immediate=True)
+        consumer.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await consumer
+        # The item was discarded by the immediate close, so join() must not
+        # wait for a task_done() that will never come.
+        yield q.join()
+        self.assertEqual(0, q.qsize())
+
+
+class PriorityQueueCancelledGetterTest(QueueCancelledGetterTest):
+    queue_class = queues.PriorityQueue
+
+
+class LifoQueueCancelledGetterTest(QueueCancelledGetterTest):
+    queue_class = queues.LifoQueue
+
+
 class ProducerConsumerTest(AsyncTestCase):
     @gen_test
     def test_producer_consumer(self):

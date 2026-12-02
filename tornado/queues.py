@@ -27,10 +27,12 @@ to those provided in the standard library's `asyncio package
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import datetime
 import heapq
-from collections.abc import Awaitable
+import weakref
+from collections.abc import Awaitable, Generator
 from typing import Any, Generic, TypeVar
 
 from tornado import ioloop
@@ -39,7 +41,15 @@ from tornado.locks import Event
 
 _T = TypeVar("_T")
 
-__all__ = ["Queue", "PriorityQueue", "LifoQueue", "QueueFull", "QueueEmpty"]
+__all__ = [
+    "Queue",
+    "PriorityQueue",
+    "LifoQueue",
+    "QueueFull",
+    "QueueEmpty",
+    "QueueClosed",
+    "QueueShutDown",
+]
 
 
 class QueueEmpty(Exception):
@@ -52,6 +62,57 @@ class QueueFull(Exception):
     """Raised by `.Queue.put_nowait` when a queue is at its maximum size."""
 
     pass
+
+
+class QueueClosed(Exception):
+    """Raised when the queue has been closed.
+
+    A closed queue accepts no new items. `.Queue.put` and `.Queue.put_nowait`
+    raise `QueueClosed` immediately; the items that had already been accepted
+    can still be retrieved with `.Queue.get` and `.Queue.get_nowait`, after
+    which those methods raise `QueueClosed` too. An ``async for`` loop over
+    the queue therefore ends normally once the queue has drained.
+
+    Coroutines that are already waiting in `.Queue.get` or `.Queue.put` when
+    `.Queue.close` is called are woken immediately and raise `QueueClosed`.
+
+    .. versionadded:: 6.7
+    """
+
+    pass
+
+
+# `asyncio.Queue` uses this name for the same condition.
+QueueShutDown = QueueClosed
+
+
+class _QueueGetter(Future[_T]):
+    """A future returned by `.Queue.get`.
+
+    If the task awaiting this future is cancelled after `.Queue.put_nowait`
+    has already handed an item to it, the item is offered to the next waiting
+    getter (or put back in the queue) instead of being lost.
+    """
+
+    def __init__(self, queue: Queue[_T]) -> None:
+        super().__init__()
+        # A weak reference avoids a reference cycle: the queue keeps pending
+        # getters in ``_getters``.
+        self.queue = weakref.ref(queue)
+
+    def __await__(self) -> Generator[Any, None, _T]:
+        try:
+            return (yield from super().__await__())
+        except asyncio.CancelledError:
+            if self.done() and not self.cancelled():
+                # Calling exception() also marks it as retrieved, avoiding
+                # an "exception was never retrieved" warning if the queue was
+                # closed just as this task was cancelled.
+                if self.exception() is None:
+                    queue = self.queue()
+                    if queue is not None:
+                        queue._put_cancelled(self.result())
+            raise
 
 
 def _set_timeout(
@@ -68,12 +129,25 @@ def _set_timeout(
         future.add_done_callback(lambda _: io_loop.remove_timeout(timeout_handle))
 
 
+def _set_exception_unless_done(future: Future[Any], exc: BaseException) -> None:
+    # A waiter may have timed out or been cancelled while it was queued; in
+    # that case leave it alone instead of raising InvalidStateError (or
+    # logging "Exception after Future was cancelled").
+    if not future.done():
+        future.set_exception(exc)
+
+
 class _QueueIterator(Generic[_T]):
     def __init__(self, q: Queue[_T]) -> None:
         self.q = q
 
-    def __anext__(self) -> Awaitable[_T]:
-        return self.q.get()
+    async def __anext__(self) -> _T:
+        try:
+            return await self.q.get()
+        except QueueClosed:
+            # A drained, closed queue ends ``async for`` instead of raising,
+            # so consumers stop cleanly during shutdown.
+            raise StopAsyncIteration
 
 
 class Queue(Generic[_T]):
@@ -164,6 +238,8 @@ class Queue(Generic[_T]):
         self._unfinished_tasks = 0
         self._finished = Event()
         self._finished.set()
+        self._closed = False
+        self._closed_immediate = False
 
     @property
     def maxsize(self) -> int:
@@ -183,6 +259,72 @@ class Queue(Generic[_T]):
         else:
             return self.qsize() >= self.maxsize
 
+    def closed(self) -> bool:
+        """Return ``True`` if `.close` has been called on this queue.
+
+        .. versionadded:: 6.7
+        """
+        return self._closed
+
+    def close(self, immediate: bool = False) -> None:
+        """Close the queue: refuse new items and wake all waiters.
+
+        Items that were accepted before this call are not discarded:
+        consumers may keep calling `.get` and `.get_nowait` until the queue
+        is empty, at which point those methods raise `QueueClosed`. Closing
+        a queue is therefore safe during shutdown: no accepted task is lost.
+
+        Any coroutines currently waiting in `.get` or `.put` are woken
+        immediately and raise `QueueClosed`. The waiters in `.get` can only
+        be waiting on an empty queue, so there is nothing left for them. An
+        ``async for`` loop over the queue ends normally once it has drained.
+
+        If ``immediate`` is true, the items still in the queue are discarded
+        instead of being left for consumers, and the unfinished-task count is
+        reduced accordingly so that `.join` can complete. By default,
+        `.join` keeps waiting until every accepted item has been passed to
+        `.task_done`.
+
+        Closing an already-closed queue has no effect.
+
+        .. versionadded:: 6.7
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._closed_immediate = immediate
+
+        if immediate:
+            # Account for the discarded items so that join() can complete.
+            while self._queue:
+                self._get()
+                if self._unfinished_tasks > 0:
+                    self._unfinished_tasks -= 1
+            if self._unfinished_tasks == 0:
+                self._finished.set()
+
+        # A putter's item was never accepted by the queue, so reject it
+        # instead of enqueuing it during shutdown.
+        putters, self._putters = self._putters, collections.deque([])
+        for _, putter in putters:
+            _set_exception_unless_done(putter, QueueClosed("queue is closed"))
+
+        # No more items can arrive, so wake waiting consumers. (The queue is
+        # empty whenever getters are waiting, so there is nothing to drain.)
+        getters, self._getters = self._getters, collections.deque([])
+        for getter in getters:
+            _set_exception_unless_done(getter, QueueClosed("queue is closed"))
+
+    def shutdown(self, immediate: bool = False) -> None:
+        """Close the queue. Alias for `.close`.
+
+        This matches the name of the standard library's
+        `asyncio.Queue.shutdown`.
+
+        .. versionadded:: 6.7
+        """
+        self.close(immediate)
+
     def put(
         self, item: _T, timeout: float | datetime.timedelta | None = None
     ) -> Future[None]:
@@ -190,6 +332,9 @@ class Queue(Generic[_T]):
 
         Returns a Future, which raises `TimeoutError` after a
         timeout.
+
+        If the queue is closed, the returned Future raises `QueueClosed` and
+        the item is not accepted.
 
         ``timeout`` may be a number denoting a time (on the same
         scale as `tornado.ioloop.IOLoop.time`, normally `time.time`), or a
@@ -199,6 +344,10 @@ class Queue(Generic[_T]):
         .. versionchanged:: 6.6
            A ``timeout`` argument of zero will either return or raise immediately.
            Previously, zero was treated equivalent to ``None`` (wait forever).
+
+        .. versionchanged:: 6.7
+           Raises `QueueClosed` if the queue is closed, including when the
+           queue is closed while the Future is waiting for room.
         """
         future: Future[None] = Future()
         try:
@@ -206,6 +355,8 @@ class Queue(Generic[_T]):
         except QueueFull:
             self._putters.append((item, future))
             _set_timeout(future, timeout)
+        except QueueClosed as e:
+            future.set_exception(e)
         else:
             future.set_result(None)
         return future
@@ -214,8 +365,11 @@ class Queue(Generic[_T]):
         """Put an item into the queue without blocking.
 
         If no free slot is immediately available, raise `QueueFull`.
+        If the queue is closed, raise `QueueClosed`.
         """
         self._consume_expired()
+        if self._closed:
+            raise QueueClosed("queue is closed")
         if self._getters:
             assert self.empty(), "queue non-empty, why are getters waiting?"
             getter = self._getters.popleft()
@@ -231,6 +385,9 @@ class Queue(Generic[_T]):
 
         Returns an awaitable which resolves once an item is available, or raises
         `TimeoutError` after a timeout.
+
+        Items that were put before `.close` was called may still be retrieved;
+        once a closed queue has drained, `.get` raises `QueueClosed`.
 
         ``timeout`` may be a number denoting a time (on the same
         scale as `tornado.ioloop.IOLoop.time`, normally `time.time`), or a
@@ -249,10 +406,17 @@ class Queue(Generic[_T]):
         .. versionchanged:: 6.6
            A ``timeout`` argument of zero will either return or raise immediately.
            Previously, zero was treated equivalent to ``None`` (wait forever).
+
+        .. versionchanged:: 6.7
+           Raises `QueueClosed` when the queue is closed and empty, and
+           returns an item to the queue if the awaiting task is cancelled
+           after the item was handed to it.
         """
-        future: Future[_T] = Future()
+        future: Future[_T] = _QueueGetter(self)
         try:
             future.set_result(self.get_nowait())
+        except QueueClosed as e:
+            future.set_exception(e)
         except QueueEmpty:
             self._getters.append(future)
             _set_timeout(future, timeout)
@@ -262,7 +426,7 @@ class Queue(Generic[_T]):
         """Remove and return an item from the queue without blocking.
 
         Return an item if one is immediately available, else raise
-        `QueueEmpty`.
+        `QueueEmpty`. If the queue is closed and empty, raise `QueueClosed`.
         """
         self._consume_expired()
         if self._putters:
@@ -273,6 +437,8 @@ class Queue(Generic[_T]):
             return self._get()
         elif self.qsize():
             return self._get()
+        elif self._closed:
+            raise QueueClosed("queue is closed")
         else:
             raise QueueEmpty
 
@@ -327,6 +493,32 @@ class Queue(Generic[_T]):
     def __put_internal(self, item: _T) -> None:
         self._unfinished_tasks += 1
         self._finished.clear()
+        self._put(item)
+
+    def _put_cancelled(self, item: _T) -> None:
+        # An item was handed to a getter whose task was cancelled before the
+        # item could be returned to it. Offer the item to the next live
+        # getter, or put it back in the queue (preserving subclass ordering).
+        # It was counted as unfinished when it was first put, so don't count
+        # it again.
+        self._consume_expired()
+        while self._getters:
+            getter = self._getters.popleft()
+            if getter.done():
+                continue
+            future_set_result_unless_cancelled(getter, item)
+            if not getter.cancelled():
+                return
+        if self._closed_immediate:
+            # close(immediate=True) asked for all remaining items to be
+            # discarded, and this one was no longer in the queue when that
+            # happened, so discard it too. Reduce the unfinished-task count
+            # so that join() can complete.
+            if self._unfinished_tasks > 0:
+                self._unfinished_tasks -= 1
+            if self._unfinished_tasks == 0:
+                self._finished.set()
+            return
         self._put(item)
 
     def _consume_expired(self) -> None:
