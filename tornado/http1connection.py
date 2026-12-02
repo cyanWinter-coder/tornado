@@ -67,6 +67,15 @@ class _QuietException(Exception):
         pass
 
 
+class _IncompleteMessageError(httputil.HTTPInputError):
+    """An HTTPInputError for a message whose body was cut short by a close.
+
+    Unlike a genuinely malformed message (bad syntax, over-long headers), a
+    peer abandoning an upload is common and benign, so it is logged at debug
+    level rather than info.
+    """
+
+
 class _ExceptionLoggingContext:
     """Used with the ``with`` statement when calling delegate methods to
     log any exceptions with the given logger.  Any exceptions caught are
@@ -273,21 +282,39 @@ class HTTP1Connection(httputil.HTTPConnection):
                     except TimeoutError:
                         self.close()
                         return False
+            # Keep the stream open if the headers exceed the limit so the
+            # server can write a 400 response (and any pipelined data stays
+            # in the buffer instead of being lost when the stream closes).
+            # The HTTPInputError raised below is what ultimately closes the
+            # connection, so a second request can never be parsed out of the
+            # bytes that followed the over-long headers.
             header_future = self.stream.read_until_regex(
-                b"\r?\n\r?\n", max_bytes=self.params.max_header_size
+                b"\r?\n\r?\n",
+                max_bytes=self.params.max_header_size,
+                keep_open_on_max_bytes=True,
             )
-            if self.params.header_timeout is None:
-                header_data = await header_future
-            else:
-                try:
-                    header_data = await gen.with_timeout(
-                        self.stream.io_loop.time() + self.params.header_timeout,
-                        header_future,
-                        quiet_exceptions=iostream.StreamClosedError,
-                    )
-                except TimeoutError:
-                    self.close()
-                    return False
+            try:
+                if self.params.header_timeout is None:
+                    header_data = await header_future
+                else:
+                    try:
+                        header_data = await gen.with_timeout(
+                            self.stream.io_loop.time() + self.params.header_timeout,
+                            header_future,
+                            quiet_exceptions=iostream.StreamClosedError,
+                        )
+                    except TimeoutError:
+                        self.close()
+                        return False
+            except iostream.UnsatisfiableReadError:
+                # The header limit was reached before the end of the
+                # headers. Translate it into an HTTPInputError so the
+                # server replies with a 400 instead of silently closing
+                # the connection, and so that the same code path handles
+                # both clients and servers. The stream was kept open by
+                # keep_open_on_max_bytes; the HTTPInputError handler below
+                # writes the 400 (server side) and then closes it.
+                raise httputil.HTTPInputError("Header too long")
             start_line_str, headers = self._parse_headers(header_data)
             if self.is_client:
                 resp_start_line = httputil.parse_response_start_line(start_line_str)
@@ -356,19 +383,8 @@ class HTTP1Connection(httputil.HTTPConnection):
                     resp_start_line.code if self.is_client else 0, headers, delegate
                 )
                 if body_future is not None:
-                    if self._body_timeout is None:
-                        await body_future
-                    else:
-                        try:
-                            await gen.with_timeout(
-                                self.stream.io_loop.time() + self._body_timeout,
-                                body_future,
-                                quiet_exceptions=iostream.StreamClosedError,
-                            )
-                        except TimeoutError:
-                            gen_log.info("Timeout reading body from %s", self.context)
-                            self.stream.close()
-                            return False
+                    if not await self._await_body(body_future):
+                        return False
             self._read_finished = True
             if not self._write_finished or self.is_client:
                 with _ExceptionLoggingContext(app_log):
@@ -391,13 +407,22 @@ class HTTP1Connection(httputil.HTTPConnection):
             if self.stream is None:
                 return False
         except httputil.HTTPInputError as e:
-            gen_log.info("Malformed HTTP message from %s: %s", self.context, e)
-            if not self.is_client:
+            if isinstance(e, _IncompleteMessageError):
+                # A peer that abandoned a message it had framed (e.g. a
+                # client aborting an upload) is common and benign, so log it
+                # at debug level instead of as a malformed message.
+                gen_log.debug("Incomplete HTTP message from %s: %s", self.context, e)
+            else:
+                gen_log.info("Malformed HTTP message from %s: %s", self.context, e)
+            if not self.is_client and not self.stream.closed():
                 await self.stream.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             elif not need_delegate_close:
                 # The error came before headers_received, so the delegate
                 # doesn't know about this message yet. Tell it the
-                # connection is closed so a client request doesn't hang.
+                # connection is closed so a client request doesn't hang (and
+                # on the server side, a stream that was already closed
+                # cannot get the 400 response that would otherwise take
+                # this place).
                 need_delegate_close = True
             self.close()
             return False
@@ -482,6 +507,74 @@ class HTTP1Connection(httputil.HTTPConnection):
         Overrides the value from `.HTTP1ConnectionParameters`.
         """
         self._max_body_size = max_body_size
+
+    async def _await_body(self, body_future: Awaitable[None]) -> bool:
+        """Await a body read, applying the body timeout.
+
+        Returns True if the body was read in full. Returns False if the
+        body timeout expired (the connection has been closed).
+
+        On the server side, raises `.HTTPInputError` if the message framing
+        cannot be completed: the connection closed while the message still
+        had more body to read, or a read hit its byte limit (such as an
+        over-long chunk size line). A request that promised more data than
+        it sent must not be followed by another message on the same
+        connection, so the connection is torn down after the error.
+
+        The one server-side exception is once the application has produced
+        its response: when ``finish()`` runs while the request body is still
+        being read, the connection is closed on purpose because there is no
+        need to consume the rest of the body (the
+        ``Expect: 100-continue`` early-response pattern). The client side is
+        left to its historical behavior: a response whose body is cut short
+        by the connection closing is an error that the caller must see.
+        """
+        body_errors = (
+            iostream.StreamClosedError,
+            iostream.UnsatisfiableReadError,
+        )
+
+        def tolerate_incomplete() -> bool:
+            # Re-checked after the await because finish() can run during
+            # headers_received, before the body read has even started.
+            return not self.is_client and self._write_finished
+
+        if self._body_timeout is None:
+            try:
+                await body_future
+            except body_errors as e:
+                if tolerate_incomplete():
+                    # The application already answered, so an unfinished
+                    # request body is the expected end of the exchange, not a
+                    # protocol error; let normal connection teardown take over.
+                    return True
+                if self.is_client:
+                    # Preserve the client's historical error reporting: the
+                    # caller receives the underlying stream error.
+                    raise
+                raise _IncompleteMessageError(
+                    "Connection closed before the entire body was received"
+                ) from e
+            return True
+        try:
+            await gen.with_timeout(
+                self.stream.io_loop.time() + self._body_timeout,
+                body_future,
+                quiet_exceptions=body_errors,
+            )
+        except TimeoutError:
+            gen_log.info("Timeout reading body from %s", self.context)
+            self.stream.close()
+            return False
+        except body_errors as e:
+            if tolerate_incomplete():
+                return True
+            if self.is_client:
+                raise
+            raise _IncompleteMessageError(
+                "Connection closed before the entire body was received"
+            ) from e
+        return True
 
     def _validate_headers(
         self,
@@ -891,7 +984,18 @@ class HTTP1Connection(httputil.HTTPConnection):
             if work >= _YIELD_THRESHOLD:
                 work = 0
                 await asyncio.sleep(0)
-            chunk_len_str = await read(self.stream.read_until(b"\r\n", max_bytes=64))
+            try:
+                chunk_len_str = await read(
+                    self.stream.read_until(
+                        b"\r\n", max_bytes=64, keep_open_on_max_bytes=True
+                    )
+                )
+            except iostream.UnsatisfiableReadError:
+                # The chunk size line exceeded its 64-byte limit, so the
+                # framing is malformed. Convert the stream-level error so
+                # both client and server report an HTTPInputError and the
+                # connection is not treated as merely incomplete.
+                raise httputil.HTTPInputError("chunk size line too long")
             try:
                 chunk_len = parse_hex_int(native_str(chunk_len_str[:-2]))
             except ValueError:

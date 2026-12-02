@@ -43,7 +43,11 @@ from typing import (
 )
 
 from tornado import ioloop
-from tornado.concurrent import Future, future_set_result_unless_cancelled
+from tornado.concurrent import (
+    Future,
+    future_set_exception_unless_cancelled,
+    future_set_result_unless_cancelled,
+)
 from tornado.log import gen_log
 from tornado.netutil import _client_ssl_defaults, _server_ssl_defaults, ssl_wrap_socket
 from tornado.util import errno_from_exception
@@ -278,6 +282,12 @@ class BaseIOStream:
         self._read_delimiter: bytes | None = None
         self._read_regex: Pattern[bytes] | None = None
         self._read_max_bytes: int | None = None
+        # When a read_until* call hits its max_bytes limit, the stream is
+        # normally closed (the pending read cannot make progress). Callers
+        # that can recover from the limit (such as an HTTP server that wants
+        # to send an error response first) set this to keep the stream open;
+        # the read then fails with UnsatisfiableReadError instead.
+        self._read_max_bytes_keeps_open = False
         self._read_bytes: int | None = None
         self._read_partial = False
         self._read_future: Future[Any] | None = None
@@ -340,7 +350,10 @@ class BaseIOStream:
         return None
 
     def read_until_regex(
-        self, regex: bytes, max_bytes: int | None = None
+        self,
+        regex: bytes,
+        max_bytes: int | None = None,
+        keep_open_on_max_bytes: bool = False,
     ) -> Awaitable[bytes]:
         """Asynchronously read until we have matched the given regex.
 
@@ -351,6 +364,13 @@ class BaseIOStream:
         if more than ``max_bytes`` bytes have been read and the regex is
         not satisfied.
 
+        If ``keep_open_on_max_bytes`` is true, the connection is not closed
+        when the ``max_bytes`` limit is reached. Instead, the returned
+        future fails with `.UnsatisfiableReadError`, the stream stays open
+        (with the over-limit data still in its read buffer), and the caller
+        is responsible for closing it once any error response has been
+        written.
+
         .. versionchanged:: 4.0
             Added the ``max_bytes`` argument.  The ``callback`` argument is
             now optional and a `.Future` will be returned if it is omitted.
@@ -360,13 +380,20 @@ class BaseIOStream:
            The ``callback`` argument was removed. Use the returned
            `.Future` instead.
 
+        .. versionchanged:: 6.7
+           Added the ``keep_open_on_max_bytes`` argument.
+
         """
         future = self._start_read()
         self._read_regex = re.compile(regex)
         self._read_max_bytes = max_bytes
+        self._read_max_bytes_keeps_open = keep_open_on_max_bytes
         try:
             self._try_inline_read()
         except UnsatisfiableReadError as e:
+            if self._read_max_bytes_keeps_open:
+                self._fail_read_without_closing(e)
+                return future
             # Handle this the same way as in _handle_events.
             gen_log.info("Unsatisfiable read, closing connection: %s" % e)
             self.close(exc_info=e)
@@ -379,7 +406,10 @@ class BaseIOStream:
         return future
 
     def read_until(
-        self, delimiter: bytes, max_bytes: int | None = None
+        self,
+        delimiter: bytes,
+        max_bytes: int | None = None,
+        keep_open_on_max_bytes: bool = False,
     ) -> Awaitable[bytes]:
         """Asynchronously read until we have found the given delimiter.
 
@@ -389,6 +419,13 @@ class BaseIOStream:
         if more than ``max_bytes`` bytes have been read and the delimiter
         is not found.
 
+        If ``keep_open_on_max_bytes`` is true, the connection is not closed
+        when the ``max_bytes`` limit is reached. Instead, the returned
+        future fails with `.UnsatisfiableReadError`, the stream stays open
+        (with the over-limit data still in its read buffer), and the caller
+        is responsible for closing it once any error response has been
+        written.
+
         .. versionchanged:: 4.0
             Added the ``max_bytes`` argument.  The ``callback`` argument is
             now optional and a `.Future` will be returned if it is omitted.
@@ -397,13 +434,20 @@ class BaseIOStream:
 
            The ``callback`` argument was removed. Use the returned
            `.Future` instead.
+
+        .. versionchanged:: 6.7
+           Added the ``keep_open_on_max_bytes`` argument.
         """
         future = self._start_read()
         self._read_delimiter = delimiter
         self._read_max_bytes = max_bytes
+        self._read_max_bytes_keeps_open = keep_open_on_max_bytes
         try:
             self._try_inline_read()
         except UnsatisfiableReadError as e:
+            if self._read_max_bytes_keeps_open:
+                self._fail_read_without_closing(e)
+                return future
             # Handle this the same way as in _handle_events.
             gen_log.info("Unsatisfiable read, closing connection: %s" % e)
             self.close(exc_info=e)
@@ -816,8 +860,13 @@ class BaseIOStream:
                 self._state = state
                 self.io_loop.update_handler(self.fileno(), self._state)
         except UnsatisfiableReadError as e:
-            gen_log.info("Unsatisfiable read, closing connection: %s" % e)
-            self.close(exc_info=e)
+            if self._read_max_bytes_keeps_open:
+                # The caller asked to keep the stream open so it can write
+                # an error response; fail only the pending read.
+                self._fail_read_without_closing(e)
+            else:
+                gen_log.info("Unsatisfiable read, closing connection: %s" % e)
+                self.close(exc_info=e)
         except Exception as e:
             gen_log.error("Uncaught exception, closing connection.", exc_info=True)
             self.close(exc_info=e)
@@ -1049,6 +1098,23 @@ class BaseIOStream:
                 "delimiter %r not found within %d bytes"
                 % (delimiter, self._read_max_bytes)
             )
+
+    def _fail_read_without_closing(self, error: UnsatisfiableReadError) -> None:
+        # Fail the pending read with error while leaving the stream and its
+        # read buffer untouched, so a caller that opted into
+        # keep_open_on_max_bytes can write an error response before closing
+        # the connection itself.
+        future = self._read_future
+        self._read_future = None
+        self._read_bytes = self._read_delimiter = self._read_regex = None
+        self._read_partial = False
+        self._read_max_bytes = None
+        self._read_max_bytes_keeps_open = False
+        if future is not None:
+            future_set_exception_unless_cancelled(future, error)
+            # Reference the exception so it does not produce an
+            # "exception was never retrieved" warning.
+            future.exception()
 
     def _handle_write(self) -> None:
         while True:

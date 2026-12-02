@@ -1580,16 +1580,16 @@ class MaxHeaderSizeTest(AsyncHTTPTestCase):
         self.assertEqual(response.body, b"Hello world")
 
     def test_large_headers(self):
-        with ExpectLog(gen_log, "Unsatisfiable read", required=False):
+        # An oversized request gets a 400 response and the connection is
+        # closed, so any pipelined request after it cannot be parsed as a
+        # new request on this connection.
+        with ExpectLog(gen_log, "Malformed HTTP message", required=False):
             try:
                 self.fetch("/", headers={"X-Filler": "a" * 1000}, raise_error=True)
                 self.fail("did not raise expected exception")
             except HTTPError as e:
-                # 431 is "Request Header Fields Too Large", defined in RFC
-                # 6585. However, many implementations just close the
-                # connection in this case, resulting in a missing response.
-                if e.response is not None:
-                    self.assertIn(e.response.code, (431, 599))
+                self.assertIsNotNone(e.response)
+                self.assertEqual(e.response.code, 400)
 
 
 class IdleTimeoutTest(AsyncHTTPTestCase):

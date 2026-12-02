@@ -23,6 +23,7 @@ from tornado.iostream import (
     SSLIOStream,
     StreamBufferFullError,
     StreamClosedError,
+    UnsatisfiableReadError,
     _StreamBuffer,
 )
 from tornado.locks import Condition, Event
@@ -503,6 +504,52 @@ class TestReadWriteMixin(AsyncTestCase):
             with ExpectLog(gen_log, "Unsatisfiable read", level=logging.INFO):
                 rs.read_until(b"def", max_bytes=5)
                 yield closed.wait()
+        finally:
+            ws.close()
+            rs.close()
+
+    @gen_test
+    def test_read_until_max_bytes_keeps_open(self):
+        # With keep_open_on_max_bytes, hitting the limit fails only the
+        # pending read; the stream stays open so the caller can decide what
+        # to do (an HTTP server uses this to send an error response first).
+        rs, ws = yield self.make_iostream_pair()
+        try:
+            fut = rs.read_until(b"def", max_bytes=5, keep_open_on_max_bytes=True)
+            ws.write(b"123456")
+            with self.assertRaises(UnsatisfiableReadError):
+                yield fut
+            self.assertFalse(rs.closed())
+            rs.close()
+        finally:
+            ws.close()
+            rs.close()
+
+    @gen_test
+    def test_read_until_max_bytes_keeps_open_inline(self):
+        # Same as the previous test, but the over-limit data is already
+        # buffered when the read starts, so the failure is raised inline.
+        rs, ws = yield self.make_iostream_pair()
+        try:
+            ws.write(b"123456")
+            with self.assertRaises(UnsatisfiableReadError):
+                yield rs.read_until(b"def", max_bytes=5, keep_open_on_max_bytes=True)
+            self.assertFalse(rs.closed())
+            rs.close()
+        finally:
+            ws.close()
+            rs.close()
+
+    @gen_test
+    def test_read_until_regex_max_bytes_keeps_open(self):
+        rs, ws = yield self.make_iostream_pair()
+        try:
+            fut = rs.read_until_regex(b"def", max_bytes=5, keep_open_on_max_bytes=True)
+            ws.write(b"123456")
+            with self.assertRaises(UnsatisfiableReadError):
+                yield fut
+            self.assertFalse(rs.closed())
+            rs.close()
         finally:
             ws.close()
             rs.close()
@@ -1270,6 +1317,23 @@ class TestIOStream(TestIOStreamMixin):
 
     def _make_client_iostream(self, connection, **kwargs):
         return IOStream(connection, **kwargs)
+
+    @gen_test
+    def test_read_until_max_bytes_keeps_open_is_writable(self):
+        # After a max_bytes failure with keep_open_on_max_bytes, a TCP stream
+        # can still write an error response before it is closed.
+        rs, ws = yield self.make_iostream_pair()
+        try:
+            ws.write(b"123456")
+            with self.assertRaises(UnsatisfiableReadError):
+                yield rs.read_until(b"def", max_bytes=5, keep_open_on_max_bytes=True)
+            self.assertFalse(rs.closed())
+            yield rs.write(b"error response")
+            data = yield ws.read_bytes(len(b"error response"))
+            self.assertEqual(data, b"error response")
+        finally:
+            ws.close()
+            rs.close()
 
 
 class TestIOStreamSSL(TestIOStreamMixin):

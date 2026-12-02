@@ -2,7 +2,11 @@ import logging
 import socket
 
 from tornado import gen, httputil
-from tornado.http1connection import HTTP1Connection, HTTP1ServerConnection
+from tornado.http1connection import (
+    HTTP1Connection,
+    HTTP1ConnectionParameters,
+    HTTP1ServerConnection,
+)
 from tornado.httputil import HTTPMessageDelegate, HTTPServerConnectionDelegate
 from tornado.iostream import IOStream, StreamClosedError
 from tornado.locks import Event
@@ -195,6 +199,60 @@ class HTTP1ConnectionTest(AsyncTestCase):
         with ExpectLog(gen_log, ".*improperly terminated chunk", level=logging.INFO):
             result = yield conn.read_response(HTTPMessageDelegate())
         self.assertIs(result, False)
+
+    @gen_test
+    def test_server_oversized_headers_sends_400_and_closes(self):
+        # Headers over the limit get a 400 response, and the connection is
+        # then closed. A request pipelined after the bad one must never be
+        # processed, so only the single 400 reaches the client.
+        params = HTTP1ConnectionParameters(max_header_size=256)
+        conn = HTTP1Connection(self.server_stream, False, params)
+        yield self.client_stream.write(
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-Filler: " + b"a" * 500 + b"\r\n\r\n"
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        )
+        with ExpectLog(gen_log, ".*Header too long", level=logging.INFO):
+            result = yield conn.read_response(HTTPMessageDelegate())
+        self.assertIs(result, False)
+        data = yield self.client_stream.read_until_close()
+        self.assertEqual(data, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        self.assertTrue(self.server_stream.closed())
+
+    @gen_test
+    def test_server_truncated_fixed_body_is_protocol_error(self):
+        # Content-Length promises more bytes than the peer sends. When the
+        # write side is shut down, the server treats it as a framing error
+        # rather than waiting forever or starting on another request.
+        conn = HTTP1Connection(self.server_stream, False)
+        yield self.client_stream.write(
+            b"PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nshort"
+        )
+        self.client_stream.fileno().shutdown(socket.SHUT_WR)
+        with ExpectLog(
+            gen_log,
+            ".*Connection closed before the entire body was received",
+            level=logging.DEBUG,
+        ):
+            result = yield conn.read_response(HTTPMessageDelegate())
+        self.assertIs(result, False)
+        self.assertTrue(self.server_stream.closed())
+
+    @gen_test
+    def test_server_truncated_chunked_body_is_protocol_error(self):
+        conn = HTTP1Connection(self.server_stream, False)
+        yield self.client_stream.write(
+            b"PUT / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"100\r\nabc"
+        )
+        self.client_stream.fileno().shutdown(socket.SHUT_WR)
+        with ExpectLog(
+            gen_log,
+            ".*Connection closed before the entire body was received",
+            level=logging.DEBUG,
+        ):
+            result = yield conn.read_response(HTTPMessageDelegate())
+        self.assertIs(result, False)
+        self.assertTrue(self.server_stream.closed())
 
     @gen_test
     def test_server_connection_cancel_closes_stream(self):

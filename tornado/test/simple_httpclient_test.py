@@ -31,7 +31,7 @@ from tornado.httpserver import HTTPServer
 from tornado.http1connection import _MAX_1XX_RESPONSES
 from tornado.httputil import HTTPHeaders, ResponseStartLine
 from tornado.ioloop import IOLoop
-from tornado.iostream import IOStream, UnsatisfiableReadError
+from tornado.iostream import IOStream
 from tornado.locks import Event
 from tornado.log import app_log, gen_log
 from tornado.netutil import Resolver, bind_sockets
@@ -1225,8 +1225,11 @@ class MaxHeaderSizeTest(AsyncHTTPTestCase):
         self.assertEqual(response.body, b"ok")
 
     def test_large_headers(self):
-        with ExpectLog(gen_log, "Unsatisfiable read", level=logging.INFO):
-            with self.assertRaises(UnsatisfiableReadError):
+        # A header limit violation is reported as a malformed message and
+        # the connection closes; the client surfaces it as a stream-closed
+        # error rather than the lower-level UnsatisfiableReadError.
+        with ExpectLog(gen_log, "Malformed HTTP message", level=logging.INFO):
+            with self.assertRaises(HTTPStreamClosedError):
                 self.fetch("/large", raise_error=True)
 
 
@@ -1343,8 +1346,8 @@ class LongChunkSizeLineTest(AsyncHTTPTestCase):
         # (not when the request times out), and isn't logged as an
         # uncaught exception. The server leaves the connection open, so
         # before the fix the request failed only when it timed out.
-        with ExpectLog(gen_log, "Unsatisfiable read", level=logging.INFO):
-            with self.assertRaises(UnsatisfiableReadError):
+        with ExpectLog(gen_log, "Malformed HTTP message", level=logging.INFO):
+            with self.assertRaises(HTTPStreamClosedError):
                 self.fetch("/", raise_error=True, request_timeout=60)
 
 
