@@ -307,6 +307,18 @@ Type annotation changes
   response no longer makes the client send the request body again. Previously each
   ``100 Continue`` re-ran the ``body_producer`` and wrote the body (and, for chunked
   bodies, the final chunk) again; with a ``Content-Length`` the request failed instead.
+- `.HTTPRequest` gains a ``max_retries`` argument (also settable via the client
+  ``defaults`` or the ``SimpleAsyncHTTPClient`` constructor). When a request fails with a
+  transport-level error before any response headers are received (DNS resolution,
+  connection or TLS handshake failure, or the connection closing while the body or
+  headers are in flight), it is retried up to ``max_retries`` times. Each attempt
+  resolves the hostname again and replays the request from its original body, so a stale
+  DNS result or a consumed request body cannot be reused. Cancelling the `~asyncio.Future`
+  returned by `.AsyncHTTPClient.fetch` now closes the in-flight attempt's connection and
+  prevents further attempts; a late response from a cancelled attempt is never delivered
+  to the caller. Redirects, timeouts, and streaming callbacks keep their existing
+  semantics. The default is ``0`` (no retries), and ``curl_httpclient`` does not
+  implement retries.
 
 `tornado.tcpclient`
 ~~~~~~~~~~~~~~~~~~~

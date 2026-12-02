@@ -14,6 +14,7 @@ from types import TracebackType
 from typing import Any, Optional, Type, cast
 
 from tornado import gen, httputil, version
+from tornado.concurrent import Future
 from tornado.escape import _unicode
 from tornado.http1connection import HTTP1Connection, HTTP1ConnectionParameters
 from tornado.httpclient import (
@@ -125,6 +126,7 @@ class SimpleAsyncHTTPClient(AsyncHTTPClient):
         defaults: dict[str, Any] | None = None,
         max_header_size: int | None = None,
         max_body_size: int | None = None,
+        max_retries: int | None = None,
     ) -> None:
         super().initialize(defaults=defaults)
         self.max_clients = max_clients
@@ -140,6 +142,11 @@ class SimpleAsyncHTTPClient(AsyncHTTPClient):
         self.max_buffer_size = max_buffer_size
         self.max_header_size = max_header_size
         self.max_body_size = max_body_size
+        if max_retries is not None:
+            # Client-wide default retry budget. A per-request max_retries
+            # (which defaults to HTTPRequest._DEFAULTS["max_retries"] == 0)
+            # takes precedence through _RequestProxy's defaults lookup.
+            self.defaults["max_retries"] = max_retries
         # TCPClient could create a Resolver for us, but we have to do it
         # ourselves to support hostname_mapping.
         if resolver:
@@ -163,6 +170,22 @@ class SimpleAsyncHTTPClient(AsyncHTTPClient):
     def fetch_impl(
         self, request: HTTPRequest, callback: Callable[[HTTPResponse], None]
     ) -> None:
+        # One call to fetch() is one logical request. The coordinator records
+        # its replay boundary and owns the retry policy; the queue machinery
+        # below runs each attempt (and each redirect leg) as a single
+        # _HTTPConnection.
+        _RequestCoordinator(self, cast(_RequestProxy, request), callback).start()
+
+    def _enqueue_request(
+        self, request: HTTPRequest, callback: Callable[[HTTPResponse], None]
+    ) -> object:
+        """Enqueue one connection attempt.
+
+        This is the raw queue entry point used by the coordinator for retry
+        attempts and by `_HTTPConnection` for redirect legs, so those share
+        the coordinator's single terminal callback instead of starting a
+        nested retry policy.
+        """
         key = object()
         self.queue.append((key, request, callback))
         assert request.connect_timeout is not None
@@ -186,6 +209,7 @@ class SimpleAsyncHTTPClient(AsyncHTTPClient):
                 "max_clients limit reached, request queued. "
                 "%d active, %d queued requests." % (len(self.active), len(self.queue))
             )
+        return key
 
     def _process_queue(self) -> None:
         while self.queue and len(self.active) < self.max_clients:
@@ -250,6 +274,132 @@ class SimpleAsyncHTTPClient(AsyncHTTPClient):
         del self.waiting[key]
 
 
+def _coerce_max_retries(value: Any) -> int:
+    """Normalize the ``max_retries`` request/client value to a non-negative int."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fetch_future_of(request: HTTPRequest | _RequestProxy) -> Future[HTTPResponse] | None:
+    """Return the outer fetch Future attached to a request, if any.
+
+    The attachment is a weak reference (see `HTTPRequest._fetch_future`).
+    """
+    ref = getattr(request, "_fetch_future", None)
+    if ref is None:
+        return None
+    future = ref()
+    return cast("Future[HTTPResponse] | None", future)
+
+
+def _is_retryable_error(error: BaseException | None) -> bool:
+    """Whether a failed attempt may be replayed.
+
+    Only transport-level failures are retryable: DNS resolution failures
+    (`socket.gaierror` and other `OSError`s), refused/reset/broken
+    connections, TLS handshake failures, and stream closures. A connect-phase
+    timeout is marked by `_HTTPConnection.run`; the overall request timeout
+    is not, so it stays terminal. Programming errors (`ValueError`,
+    `KeyError`, ...) are never retried.
+    """
+    if error is None:
+        return False
+    if isinstance(error, (HTTPStreamClosedError, StreamClosedError)):
+        return True
+    if isinstance(error, OSError):
+        return True
+    if isinstance(error, HTTPTimeoutError):
+        return bool(getattr(error, "_simple_retryable", False))
+    return False
+
+
+class _RequestCoordinator:
+    """Owns the replay boundary of one logical HTTP request.
+
+    A logical request is one call to `AsyncHTTPClient.fetch`. It may consist
+    of several *attempts* (retries after retryable transport failures) and a
+    redirect chain. Each attempt is an independent `_HTTPConnection`, so DNS
+    is resolved again and the request body is written anew from the immutable
+    request template.
+
+    The coordinator is the single terminal callback for the whole logical
+    request (redirect legs are enqueued through
+    `SimpleAsyncHTTPClient._enqueue_request` with this same callback). It
+    delivers exactly one `HTTPResponse` to the original caller and never
+    starts another attempt after the outer Future has been cancelled or a
+    response has been delivered.
+    """
+
+    def __init__(
+        self,
+        client: "SimpleAsyncHTTPClient",
+        request: HTTPRequest | _RequestProxy,
+        callback: Callable[[HTTPResponse], None],
+    ) -> None:
+        self.client = client
+        if isinstance(request, _RequestProxy):
+            # fetch() already made a private copy of the caller's request;
+            # keep it as the replay template. Attempts work on copies so
+            # header augmentation from one attempt cannot affect the next.
+            self.template: HTTPRequest = request.request
+            self._first_proxy: _RequestProxy = request
+            max_retries = request.max_retries
+        else:
+            # fetch_impl() may be called directly with a plain HTTPRequest.
+            self.template = request
+            self._first_proxy = _RequestProxy(request, client.defaults)
+            max_retries = request.max_retries
+        self.callback = callback
+        self.max_retries = _coerce_max_retries(max_retries)
+        self.attempts = 0
+        self._delivered = False
+        self._cancelled = False
+        self._outer_future = _fetch_future_of(request)
+        if self._outer_future is not None:
+            self._outer_future.add_done_callback(self._on_outer_future_done)
+
+    def start(self) -> None:
+        self._enqueue(self._first_proxy)
+
+    def _replay_proxy(self) -> _RequestProxy:
+        # A fresh request with its own headers: every attempt re-runs the
+        # header setup and re-sends the (immutable) body. The weak reference
+        # to the outer Future is copied by HTTPRequest.copy().
+        new_request = self.template.copy()
+        return _RequestProxy(new_request, self.client.defaults)
+
+    def _enqueue(self, proxy: _RequestProxy) -> None:
+        self.client._enqueue_request(cast(HTTPRequest, proxy), self._on_attempt_response)
+
+    def _on_outer_future_done(self, future: Future[HTTPResponse]) -> None:
+        if future.cancelled():
+            # The caller cancelled the returned Future (directly or via task
+            # cancellation). The live _HTTPConnection registers the same
+            # Future and closes its socket; here we only fence off retries.
+            self._cancelled = True
+
+    def _on_attempt_response(self, response: HTTPResponse) -> None:
+        if self._delivered:
+            # A stale attempt's terminal callback after the logical request
+            # has already been resolved (or superseded by a retry decision).
+            return
+        if (
+            not self._cancelled
+            and self.attempts < self.max_retries
+            and getattr(response, "_simple_httpclient_retryable", False)
+        ):
+            self.attempts += 1
+            self._enqueue(self._replay_proxy())
+            return
+        self._delivered = True
+        # Forward exactly once to the callback supplied by
+        # AsyncHTTPClient.fetch (which completes the caller's Future unless
+        # it has been cancelled, in which case it logs the terminal error).
+        self.callback(response)
+
+
 class _HTTPConnection(httputil.HTTPMessageDelegate):
     _SUPPORTED_METHODS = {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"}
 
@@ -286,9 +436,30 @@ class _HTTPConnection(httputil.HTTPMessageDelegate):
         # expect_100_continue, the body is written in response to a
         # 100 Continue, and the server may send more than one of those.
         self._body_written = False
+        # Cancellation support: the Future returned by
+        # AsyncHTTPClient.fetch is attached to the request (weakly). When it
+        # is cancelled we close this attempt's underlying stream so the
+        # cancellation reaches the connection instead of leaving the request
+        # running until its timeout.
+        self._cancel_requested = False
+        self._fetch_future = _fetch_future_of(request)
         IOLoop.current().add_future(
             gen.convert_yielded(self.run()), lambda f: f.result()
         )
+        if self._fetch_future is not None:
+            self._fetch_future.add_done_callback(self._on_fetch_future_done)
+
+    def _on_fetch_future_done(self, future: Future[HTTPResponse]) -> None:
+        if not future.cancelled():
+            return
+        self._cancel_requested = True
+        self._remove_timeout()
+        stream = getattr(self, "stream", None)
+        if stream is not None and not stream.closed():
+            # Closing the stream fails the in-flight reads/writes and tells
+            # the peer the connection is gone; the normal error path reports
+            # the failure through this attempt's terminal callback.
+            stream.close()
 
     async def run(self) -> None:
         try:
@@ -368,7 +539,19 @@ class _HTTPConnection(httputil.HTTPMessageDelegate):
             except TimeoutError as e:
                 # TCPClient's timeout messages describe which phase of
                 # the connection timed out (DNS, TCP, or TLS).
-                raise HTTPTimeoutError(str(e) or "Timeout while connecting") from None
+                connect_timeout_error = HTTPTimeoutError(
+                    str(e) or "Timeout while connecting"
+                )
+                # A timeout while establishing the connection is a retryable
+                # transport failure; the request-phase timeout below is not.
+                connect_timeout_error._simple_retryable = True  # type: ignore[attr-defined]
+                raise connect_timeout_error from None
+
+            if self._cancel_requested:
+                # Cancellation arrived while we were resolving/connecting,
+                # before self.stream existed for the cancel callback to close.
+                stream.close()
+                raise HTTPStreamClosedError("Request cancelled")
 
             if self.final_callback is None:
                 # final_callback is cleared if we've hit our timeout.
@@ -589,15 +772,20 @@ class _HTTPConnection(httputil.HTTPMessageDelegate):
                     value = HTTPStreamClosedError("Stream closed")
                 else:
                     value = value.real_error
-            self._run_callback(
-                HTTPResponse(
-                    self.request,
-                    599,
-                    error=value,
-                    request_time=self.io_loop.time() - self.start_time,
-                    start_time=self.start_wall_time,
-                )
+            # Retries are only safe for transport failures that happened
+            # before any final response headers: once a status line has been
+            # processed the request may already have been acted on by the
+            # server, and replaying it could duplicate a side effect.
+            retryable = self.code is None and _is_retryable_error(value)
+            response = HTTPResponse(
+                self.request,
+                599,
+                error=value,
+                request_time=self.io_loop.time() - self.start_time,
+                start_time=self.start_wall_time,
             )
+            response._simple_httpclient_retryable = retryable  # type: ignore[attr-defined]
+            self._run_callback(response)
 
             if hasattr(self, "stream"):
                 # TODO: this may cause a StreamClosedError to be raised
@@ -771,7 +959,12 @@ class _HTTPConnection(httputil.HTTPMessageDelegate):
             self._release()
             assert self.client is not None
             request_proxy = _RequestProxy(new_request, self.client.defaults)
-            self.client.fetch_impl(cast(HTTPRequest, request_proxy), final_callback)
+            # Enqueue the redirect leg directly (rather than fetch_impl) so it
+            # remains part of the same logical request and its retry
+            # coordinator: the callback is the coordinator's terminal callback.
+            self.client._enqueue_request(
+                cast(HTTPRequest, request_proxy), final_callback
+            )
             self._on_end_request()
             return
         if self.request.streaming_callback:

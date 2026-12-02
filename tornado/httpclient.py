@@ -315,6 +315,11 @@ class AsyncHTTPClient(Configurable):
             request = request.copy()
         request_proxy = _RequestProxy(request, self.defaults)
         future: Future[HTTPResponse] = Future()
+        # Let the implementation propagate cancellation of this Future to
+        # the underlying connection. A weak reference avoids a cycle via
+        # the response's request back-reference. The reference is copied by
+        # HTTPRequest.copy() and by the copies made during redirects.
+        request._fetch_future = weakref.ref(future)
 
         def handle_response(response: "HTTPResponse") -> None:
             if response.error:
@@ -361,6 +366,14 @@ class HTTPRequest:
 
     _headers: httputil.HTTPHeaders
 
+    # Weak reference to the Future returned by AsyncHTTPClient.fetch.
+    # Implementations use it to propagate cancellation to the underlying
+    # connection. It is a weak reference so the request -> future link does
+    # not form a cycle with the future's result (the HTTPResponse -> request
+    # link). Set by AsyncHTTPClient.fetch; None for requests built and
+    # dispatched through fetch_impl directly.
+    _fetch_future: Optional["weakref.ref[Future[HTTPResponse]]"]
+
     # Default values for HTTPRequest parameters.
     # Merged with the values on the request object by AsyncHTTPClient
     # implementations.
@@ -369,6 +382,7 @@ class HTTPRequest:
         request_timeout=20.0,
         follow_redirects=True,
         max_redirects=5,
+        max_retries=0,
         decompress_response=True,
         proxy_password="",
         allow_nonstandard_methods=False,
@@ -389,6 +403,7 @@ class HTTPRequest:
         if_modified_since: float | datetime.datetime | None = None,
         follow_redirects: bool | None = None,
         max_redirects: int | None = None,
+        max_retries: int | None = None,
         user_agent: str | None = None,
         use_gzip: bool | None = None,
         network_interface: str | None = None,
@@ -449,6 +464,25 @@ class HTTPRequest:
         :arg bool follow_redirects: Should redirects be followed automatically
            or return the 3xx response? Default True.
         :arg int max_redirects: Limit for ``follow_redirects``, default 5.
+        :arg int max_retries: Number of additional attempts to make when a
+           request fails with a transport-level error before any response
+           headers have been received (DNS resolution, connection or TLS
+           handshake failure, or the connection closing while the request
+           body or response headers are in flight). Each attempt resolves the
+           hostname again and replays the request from its original body, so
+           a stale DNS result or a consumed request body cannot leak across
+           attempts. Each attempt is an independent connection and is governed
+           by the configured connect/request timeouts (as each leg of a
+           redirect chain is); a timeout of an attempt is terminal unless it
+           is a connect/DNS/TLS-phase timeout, which may be retried. Default
+           0 (no retries), so existing timeout behavior is unchanged.
+           Currently only ``simple_httpclient`` implements retries;
+           ``curl_httpclient`` ignores this value. Cancelling the Future
+           returned by `AsyncHTTPClient.fetch` propagates cancellation to the
+           in-flight attempt's underlying connection and prevents further
+           attempts.
+
+           .. versionadded:: 6.7
         :arg str user_agent: String to send as ``User-Agent`` header
         :arg decompress_response: Request a compressed response from
            the server and decompress it after downloading.  Default is True,
@@ -576,6 +610,7 @@ class HTTPRequest:
         self.request_timeout = request_timeout
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
+        self.max_retries = max_retries
         self.user_agent = user_agent
         if decompress_response is not None:
             if isinstance(decompress_response, (str, bytes)):
@@ -603,6 +638,9 @@ class HTTPRequest:
         self.ssl_options = ssl_options
         self.expect_100_continue = expect_100_continue
         self.start_time = time.time()
+        # Set by AsyncHTTPClient.fetch to a weak reference to the returned
+        # Future; see the class-level annotation.
+        self._fetch_future: Optional[weakref.ref[Future[HTTPResponse]]] = None
 
     def copy(self) -> "HTTPRequest":
         """Returns a copy of this request.
